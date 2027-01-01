@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Live</title>
+<style>
+:root{--bg:#f3f1f7;--panel:#fff;--text:#1d1730;--line:#d5cfe3;--accent:#c81e4a}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#131020;--panel:#1e1930;--text:#eeebf7;--line:#3a3355;--accent:#ff5c82}}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif}
+main{max-width:960px;margin:auto;padding:12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));align-items:start}
+h1{grid-column:1/-1;margin:0;font-size:1.3rem}
+video,canvas{width:100%;background:#000;border-radius:8px;aspect-ratio:16/9;object-fit:contain}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+input,button{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--text)}
+button{cursor:pointer}
+button.main{background:var(--accent);border-color:var(--accent);color:#fff}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.row input{flex:1;min-width:0}
+#chat{height:280px;overflow-y:auto;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Go Live</h1>
+  <div>
+    <canvas id="stage" width="1280" height="720" hidden></canvas>
+    <video id="screen" playsinline autoplay hidden></video>
+    <video id="self" playsinline autoplay muted hidden></video>
+    <div class="row">
+      <input id="name" placeholder="Your name" maxlength="30">
+      <button id="start" class="main">Go live</button>
+    </div>
+    <div class="row">
+      <button id="mic" hidden>Mute mic</button>
+      <button id="cam" hidden>Camera off</button>
+      <button id="share" hidden>Copy viewer link</button>
+      <button id="ask" hidden>Ask to join the video</button>
+      <button id="drop" hidden>End guest call</button>
+    </div>
+    <div id="status" role="status"></div>
+    <div id="requests"></div>
+  </div>
+  <section>
+    <strong>Comments</strong>
+    <div id="chat"></div>
+    <div class="row">
+      <input id="text" placeholder="Write a comment" maxlength="300">
+      <button id="send">Send</button>
+    </div>
+  </section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const room = new URLSearchParams(location.search).get("room");
+const viewers = new Map(); // id -> {conn, name}
+let peer, me, local, program, audio, mix, hostConn, guestCall, guestId, guestAudio;
+const guestVideo = document.createElement("video");
+guestVideo.muted = true; guestVideo.playsInline = true;
+
+const status = t => $("status").textContent = t;
+const show = (...ids) => ids.forEach(i => $(i).hidden = false);
+const getMedia = () => navigator.mediaDevices.getUserMedia({video:true, audio:{echoCancellation:true}});
+
+function addComment(name, text) {
+  const p = document.createElement("p"), b = document.createElement("b");
+  b.textContent = name + ": ";
+  p.append(b, text);
+  $("chat").append(p);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+function broadcast(msg) { viewers.forEach(v => v.conn.open && v.conn.send(msg)); }
+function comment(name, text) { addComment(name, text); broadcast({t:"msg", name, text}); }
+
+/* ---------- host ---------- */
+function draw() {
+  const c = $("stage").getContext("2d");
+  c.fillStyle = "#000"; c.fillRect(0,0,1280,720);
+  const fit = (v,x,y,w,h) => {
+    if (!v.videoWidth) return;
+    const s = Math.min(w/v.videoWidth, h/v.videoHeight), dw = v.videoWidth*s, dh = v.videoHeight*s;
+    c.drawImage(v, x+(w-dw)/2, y+(h-dh)/2, dw, dh);
+  };
+  if (guestCall && guestVideo.videoWidth) { fit($("self"),0,0,640,720); fit(guestVideo,640,0,640,720); }
+  else fit($("self"),0,0,1280,720);
+}
+
+async function goLive() {
+  local = await getMedia();
+  $("self").srcObject = local;
+  audio = new AudioContext(); await audio.resume();
+  mix = audio.createMediaStreamDestination();
+  audio.createMediaStreamSource(local).connect(mix);
+  setInterval(draw, 33);
+  program = $("stage").captureStream(30);
+  program.addTrack(mix.stream.getAudioTracks()[0]);
+
+  peer = new Peer();
+  peer.on("open", id => {
+    show("stage","mic","cam","share"); status("You are live. Copy the viewer link and send it.");
+    $("share").onclick = () => {
+      const link = location.origin + location.pathname + "?room=" + id;
+      navigator.clipboard.writeText(link).then(() => status("Link copied."), () => status(link));
+    };
+  });
+  peer.on("connection", conn => {
+    conn.on("data", d => {
+      if (d.t === "join") {
+        viewers.set(conn.peer, {conn, name: String(d.name).slice(0,30)});
+        peer.call(conn.peer, program);
+        status(viewers.size + " watching");
+        return;
+      }
+      const v = viewers.get(conn.peer);
+      if (!v) return;
+      if (d.t === "msg") comment(v.name, String(d.text).slice(0,300));
+      if (d.t === "ask") request(conn.peer, v);
+      if (d.t === "leave" && conn.peer === guestId) endGuest();
+    });
+    conn.on("close", () => {
+      viewers.delete(conn.peer); $("req-" + conn.peer)?.remove();
+      if (conn.peer === guestId) endGuest();
+      status(viewers.size + " watching");
+    });
+  });
+  peer.on("call", call => {
+    if (call.peer !== guestId) return call.close();
+    guestCall = call;
+    call.answer(local); // guest hears only the host, so no echo of themselves
+    call.on("stream", s => {
+      if (guestAudio) return;
+      guestVideo.srcObject = s; guestVideo.play();
+      guestAudio = audio.createMediaStreamSource(s);
+      guestAudio.connect(mix); guestAudio.connect(audio.destination);
+      show("drop");
+    });
+  });
+  peer.on("error", e => status("Connection problem: " + e.type));
+}
+
+function request(id, v) {
+  if ($("req-" + id) || id === guestId) return;
+  const row = document.createElement("div");
+  row.className = "row"; row.id = "req-" + id;
+  row.append(v.name + " wants to join ");
+  for (const [label, ok] of [["Accept",true],["Decline",false]]) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = () => {
+      if (ok && guestId) return status("End the current guest call first.");
+      if (ok) guestId = id;
+      v.conn.send({t: ok ? "ok" : "no"});
+      row.remove();
+    };
+    row.append(b);
+  }
+  $("requests").append(row);
+}
+
+function endGuest() {
+  viewers.get(guestId)?.conn.send({t:"off"});
+  guestAudio?.disconnect(); guestCall?.close();
+  guestAudio = guestCall = guestId = null;
+  guestVideo.srcObject = null; $("drop").hidden = true;
+}
+
+/* ---------- viewer ---------- */
+function join() {
+  let watching;
+  peer = new Peer();
+  peer.on("open", () => {
+    hostConn = peer.connect(room);
+    hostConn.on("open", () => {
+      hostConn.send({t:"join", name: me});
+      show("screen","ask"); status("Connected.");
+    });
+    hostConn.on("data", async d => {
+      if (d.t === "msg") addComment(d.name, d.text);
+      if (d.t === "no") status("The host declined your request.");
+      if (d.t === "off") leaveStage();
+      if (d.t === "ok") {
+        try { local = await getMedia(); }
+        catch { hostConn.send({t:"leave"}); return status("Allow camera and mic to join."); }
+        $("self").srcObject = local; show("self","drop","mic","cam");
+        guestCall = peer.call(room, local);
+        guestCall.on("stream", s => { $("screen").srcObject = s; status("You are on the live video."); });
+      }
+    });
+    hostConn.on("close", () => { leaveStage(); status("The live has ended."); });
+  });
+  peer.on("call", call => {
+    call.answer();
+    call.on("stream", s => {
+      watching = s;
+      if (!guestCall) { $("screen").srcObject = s; $("screen").play().catch(() => { $("screen").controls = true; }); }
+    });
+  });
+  peer.on("error", e => status(e.type === "peer-unavailable" ? "This live is not running." : "Connection problem: " + e.type));
+
+  window.leaveStage = () => {
+    guestCall?.close(); guestCall = null;
+    local?.getTracks().forEach(t => t.stop()); local = null;
+    ["self","drop","mic","cam"].forEach(i => $(i).hidden = true);
+    $("screen").srcObject = watching || null;
+  };
+}
+
+/* ---------- buttons ---------- */
+if (room) $("start").textContent = "Watch";
+$("start").onclick = async () => {
+  me = $("name").value.trim() || (room ? "Viewer" : "Host");
+  $("start").disabled = true;
+  try { room ? join() : await goLive(); $("name").disabled = true; }
+  catch (e) { $("start").disabled = false; status("Could not start. Allow camera and microphone access, then try again."); }
+};
+function send() {
+  const text = $("text").value.trim();
+  if (!text || !peer) return;
+  if (room) { if (!hostConn?.open) return; hostConn.send({t:"msg", text}); }
+  else comment(me, text);
+  $("text").value = "";
+}
+$("send").onclick = send;
+$("text").onkeydown = e => e.key === "Enter" && send();
+$("ask").onclick = () => { if (!guestCall) { hostConn.send({t:"ask"}); status("Request sent to the host."); } };
+$("drop").onclick = () => { if (room) { hostConn.send({t:"leave"}); leaveStage(); } else endGuest(); };
+for (const [id, kind, on, off] of [["mic","Audio","Mute mic","Unmute mic"],["cam","Video","Camera off","Camera on"]]) {
+  $(id).onclick = () => {
+    const t = local["get" + kind + "Tracks"]()[0];
+    t.enabled = !t.enabled;
+    $(id).textContent = t.enabled ? on : off;
+  };
+}
+</script>
+</body>
+</html>
