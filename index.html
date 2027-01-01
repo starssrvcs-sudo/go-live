@@ -37,7 +37,7 @@ button.main{background:var(--accent);border-color:var(--accent);color:#fff}
       <button id="cam" hidden>Camera off</button>
       <button id="share" hidden>Copy viewer link</button>
       <button id="ask" hidden>Ask to join the video</button>
-      <button id="drop" hidden>End guest call</button>
+      <button id="drop" hidden>Leave the video</button>
     </div>
     <div id="status" role="status"></div>
     <div id="requests"></div>
@@ -56,10 +56,9 @@ button.main{background:var(--accent);border-color:var(--accent);color:#fff}
 const $ = id => document.getElementById(id);
 const room = new URLSearchParams(location.search).get("room");
 const viewers = new Map(); // id -> {conn, name}
-let peer, me, local, program, audio, mix, hostConn, guestCall, guestId, guestAudio;
-const guestVideo = document.createElement("video");
-guestVideo.muted = true; guestVideo.playsInline = true;
-
+let peer, me, local, program, audio, mix, mic, hostConn, guestCall;
+const MAX_GUESTS = 3;
+const approved = new Set(), guests = new Map(); // id -> {call, video, dest, source}
 const status = t => $("status").textContent = t;
 const show = (...ids) => ids.forEach(i => $(i).hidden = false);
 const getMedia = () => navigator.mediaDevices.getUserMedia({video:true, audio:{echoCancellation:true}});
@@ -83,8 +82,9 @@ function draw() {
     const s = Math.min(w/v.videoWidth, h/v.videoHeight), dw = v.videoWidth*s, dh = v.videoHeight*s;
     c.drawImage(v, x+(w-dw)/2, y+(h-dh)/2, dw, dh);
   };
-  if (guestCall && guestVideo.videoWidth) { fit($("self"),0,0,640,720); fit(guestVideo,640,0,640,720); }
-  else fit($("self"),0,0,1280,720);
+  const tiles = [$("self"), ...[...guests.values()].map(g => g.video)].filter(v => v.videoWidth);
+  const cols = tiles.length > 1 ? 2 : 1, rows = tiles.length > 2 ? 2 : 1, w = 1280/cols, h = 720/rows;
+  tiles.forEach((v,i) => fit(v, (i%cols)*w, Math.floor(i/cols)*h, w, h));
 }
 
 async function goLive() {
@@ -94,7 +94,8 @@ async function goLive() {
   setTimeout(() => { if (!$("self").videoWidth) status("No picture from the camera. Close other apps using it, then reload."); }, 4000);
   audio = new AudioContext(); await audio.resume();
   mix = audio.createMediaStreamDestination();
-  audio.createMediaStreamSource(local).connect(mix);
+  mic = audio.createMediaStreamSource(local);
+  mic.connect(mix);
   setInterval(draw, 33);
   program = $("stage").captureStream(30);
   program.addTrack(mix.stream.getAudioTracks()[0]);
@@ -119,53 +120,60 @@ async function goLive() {
       if (!v) return;
       if (d.t === "msg") comment(v.name, String(d.text).slice(0,300));
       if (d.t === "ask") request(conn.peer, v);
-      if (d.t === "leave" && conn.peer === guestId) endGuest();
+      if (d.t === "leave") { endGuest(conn.peer); $("req-" + conn.peer)?.remove(); }
     });
     conn.on("close", () => {
       viewers.delete(conn.peer); $("req-" + conn.peer)?.remove();
-      if (conn.peer === guestId) endGuest();
+      endGuest(conn.peer);
       status(viewers.size + " watching");
     });
   });
   peer.on("call", call => {
-    if (call.peer !== guestId) return call.close();
-    guestCall = call;
-    call.answer(local); // guest hears only the host, so no echo of themselves
+    const id = call.peer;
+    if (!approved.has(id) || guests.has(id)) return call.close();
+    const g = {call, video: document.createElement("video"), dest: audio.createMediaStreamDestination()};
+    g.video.muted = true; g.video.playsInline = true;
+    mic.connect(g.dest); // each guest hears the host and the other guests, not themselves
+    guests.forEach(o => o.source?.connect(g.dest));
+    guests.set(id, g);
+    call.answer(new MediaStream([program.getVideoTracks()[0], g.dest.stream.getAudioTracks()[0]]));
     call.on("stream", s => {
-      if (guestAudio) return;
-      guestVideo.srcObject = s; guestVideo.play();
-      guestAudio = audio.createMediaStreamSource(s);
-      guestAudio.connect(mix); guestAudio.connect(audio.destination);
-      show("drop");
+      if (g.source) return;
+      g.video.srcObject = s; g.video.play();
+      g.source = audio.createMediaStreamSource(s);
+      g.source.connect(mix); g.source.connect(audio.destination);
+      guests.forEach(o => o !== g && g.source.connect(o.dest));
     });
   });
   peer.on("error", e => status("Connection problem: " + e.type));
 }
 
 function request(id, v) {
-  if ($("req-" + id) || id === guestId) return;
+  if ($("req-" + id) || approved.has(id)) return;
   const row = document.createElement("div");
   row.className = "row"; row.id = "req-" + id;
-  row.append(v.name + " wants to join ");
-  for (const [label, ok] of [["Accept",true],["Decline",false]]) {
+  const button = (label, action) => {
     const b = document.createElement("button");
-    b.textContent = label;
-    b.onclick = () => {
-      if (ok && guestId) return status("End the current guest call first.");
-      if (ok) guestId = id;
-      v.conn.send({t: ok ? "ok" : "no"});
-      row.remove();
-    };
-    row.append(b);
-  }
+    b.textContent = label; b.onclick = action; row.append(b);
+  };
+  row.append(v.name + " wants to join ");
+  button("Accept", () => {
+    if (approved.size >= MAX_GUESTS) return status("3 guests are already on. Remove one first.");
+    approved.add(id);
+    v.conn.send({t:"ok"});
+    row.replaceChildren(v.name + " is a guest ");
+    button("Remove", () => endGuest(id));
+  });
+  button("Decline", () => { v.conn.send({t:"no"}); row.remove(); });
   $("requests").append(row);
 }
 
-function endGuest() {
-  viewers.get(guestId)?.conn.send({t:"off"});
-  guestAudio?.disconnect(); guestCall?.close();
-  guestAudio = guestCall = guestId = null;
-  guestVideo.srcObject = null; $("drop").hidden = true;
+function endGuest(id) {
+  if (!approved.delete(id)) return;
+  viewers.get(id)?.conn.send({t:"off"});
+  const g = guests.get(id);
+  if (g) { g.source?.disconnect(); g.call.close(); guests.delete(id); }
+  $("req-" + id)?.remove();
 }
 
 /* ---------- viewer ---------- */
@@ -227,7 +235,7 @@ function send() {
 $("send").onclick = send;
 $("text").onkeydown = e => e.key === "Enter" && send();
 $("ask").onclick = () => { if (!guestCall) { hostConn.send({t:"ask"}); status("Request sent to the host."); } };
-$("drop").onclick = () => { if (room) { hostConn.send({t:"leave"}); leaveStage(); } else endGuest(); };
+$("drop").onclick = () => { if (room) { hostConn.send({t:"leave"}); leaveStage(); } };
 for (const [id, kind, on, off] of [["mic","Audio","Mute mic","Unmute mic"],["cam","Video","Camera off","Camera on"]]) {
   $(id).onclick = () => {
     const t = local["get" + kind + "Tracks"]()[0];
