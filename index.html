@@ -27,7 +27,7 @@ button.main{background:var(--accent);border-color:var(--accent);color:#fff}
   <div>
     <canvas id="stage" width="1280" height="720" hidden></canvas>
     <video id="screen" playsinline autoplay hidden></video>
-    <video id="self" playsinline autoplay muted hidden></video>
+    <video id="self" playsinline muted hidden></video>
     <div class="row">
       <input id="name" placeholder="Your name" maxlength="30">
       <button id="start" class="main">Go live</button>
@@ -46,7 +46,7 @@ button.main{background:var(--accent);border-color:var(--accent);color:#fff}
     <strong>Comments</strong>
     <div id="chat"></div>
     <div class="row">
-      <input id="text" placeholder="Write a comment" maxlength="300">
+      <input id="text" placeholder="Type your comment here" autocomplete="off" maxlength="300">
       <button id="send">Send</button>
     </div>
   </section>
@@ -90,6 +90,8 @@ function draw() {
 async function goLive() {
   local = await getMedia();
   $("self").srcObject = local;
+  await $("self").play();
+  setTimeout(() => { if (!$("self").videoWidth) status("No picture from the camera. Close other apps using it, then reload."); }, 4000);
   audio = new AudioContext(); await audio.resume();
   mix = audio.createMediaStreamDestination();
   audio.createMediaStreamSource(local).connect(mix);
@@ -183,7 +185,7 @@ function join() {
       if (d.t === "ok") {
         try { local = await getMedia(); }
         catch { hostConn.send({t:"leave"}); return status("Allow camera and mic to join."); }
-        $("self").srcObject = local; show("self","drop","mic","cam");
+        $("self").srcObject = local; show("self","drop","mic","cam"); $("self").play();
         guestCall = peer.call(room, local);
         guestCall.on("stream", s => { $("screen").srcObject = s; status("You are on the live video."); });
       }
